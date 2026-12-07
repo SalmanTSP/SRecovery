@@ -7,7 +7,9 @@
   <p>English · <a href="docs/README.ru.md">Русский</a> · <a href="docs/README.zh.md">简体中文</a> · <a href="docs/README.ar.md">العربية</a></p>
 </div>
 
-<img width="1680" height="1316" alt="image" src="https://github.com/user-attachments/assets/f2e93de4-6d9a-4ada-b9bd-43697420040e" />
+## 🖥️ Application Interface
+
+![SRecovery Interface](assets/screenshot.png)
 
 ## What is SRecovery?
 

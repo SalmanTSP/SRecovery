@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+set -euo pipefail
+# Dedicated workspace; never remove existing data or overwrite the user's old workspace.
+[[ "$MSYSTEM" == MINGW64 ]] || { echo 'MINGW64 required'; exit 1; }
+ROOT="$HOME/salmantsp-recovery-engine-v03"
+mkdir -p "$ROOT"
+cd "$ROOT"
+pacman -S --needed --noconfirm base-devel git make autoconf automake-wrapper libtool mingw-w64-x86_64-gcc mingw-w64-x86_64-pkgconf mingw-w64-x86_64-curl mingw-w64-x86_64-libzip mingw-w64-x86_64-libplist mingw-w64-x86_64-libimobiledevice-glue mingw-w64-x86_64-libusbmuxd mingw-w64-x86_64-openssl mingw-w64-x86_64-libusb
+PREFIX="$ROOT/deps"
+mkdir -p "$PREFIX"
+export PATH="$PREFIX/bin:$PATH"
+export PKG_CONFIG_PATH="$(cygpath -m "$PREFIX/lib/pkgconfig")"
+fetch() {
+  local name="$1" url="$2" rev="${3:-}"
+  cd "$ROOT"
+  if [[ ! -d "$name/.git" ]]; then git clone "$url" "$name"; fi
+  cd "$name"
+  [[ "$(git remote get-url origin)" == "$url" ]] || { echo 'Unexpected repository'; return 1; }
+  if [[ -n "$rev" ]]; then git checkout "$rev"; fi
+  git rev-parse HEAD
+}
+for pair in 'libtatsu 5be0a015d293fe942833ea4bf5d14d98e539fd4f' 'libirecovery d767ca577ad4bc365570a7ef079c8d9a8ab03baa' 'libimobiledevice a7c6a134fec64be56bf689032d0487f728e22d84'; do
+  read -r lib rev <<< "$pair"
+  echo "=== BUILD $lib ==="
+  fetch "$lib" "https://github.com/libimobiledevice/$lib.git" "$rev"
+  if [[ "$lib" == libimobiledevice ]]; then ./autogen.sh --prefix="$PREFIX" --without-cython --without-readline; else ./autogen.sh --prefix="$PREFIX"; fi
+  make -j4 && make install
+done
+fetch iphone-stuck-in-recovery-full-storage https://github.com/3SENN/iphone-stuck-in-recovery-full-storage.git
+PATCH="$ROOT/iphone-stuck-in-recovery-full-storage/patches/0001-restore-Allow-overriding-the-declared-Cryptex1-SystemOSSize.patch"
+fetch idevicerestore https://github.com/libimobiledevice/idevicerestore.git 60192e97f87d1bbab5c493684e0a245b0966363f
+if git apply --check "$PATCH"; then git apply "$PATCH"; else git apply --reverse --check "$PATCH"; fi
+git diff --check
+./autogen.sh --prefix="$PREFIX"
+make -j4 && make install
+"$PREFIX/bin/idevicerestore.exe" --version
+strings "$PREFIX/bin/idevicerestore.exe" | grep -F 'IDEVICERESTORE_CRYPTEX_SIZE_MIB'
+echo ENGINE_READY

@@ -1,0 +1,51 @@
+"""Packaged-resource self-check, no USB, no writes to devices, no network."""
+import json, os, traceback
+from pathlib import Path
+import core as c
+import extensions as x
+
+SYNTHETIC = '''Software payload version: 24B156
+ECID: 0x123456
+requested restore behavior: Update
+Size of Cryptex1,SystemOS is 5892 MB
+SpaceNeededForRestore: 6251 MB ContainerFreeSpace: 6942 MB
+Transfer: Failed preallocation of 6178209792 bytes for /mnt9/cryptex1/current/os.dmg: error
+Transfer: Failed preallocation due to space.
+CHECKPOINT FAILURE: install_splat (failed to install splat)
+'''
+
+def run_selftest(output: Path):
+    report={'version':c.VERSION,'frozen':bool(getattr(__import__('sys'),'frozen',False)),'platform':os.name,'checks':{},'ok':False}
+    try:
+        from app import Studio, LANGUAGES, AGREEMENT_VERSION
+        s=Studio()
+        for name in ('ui.html','translations.json','donation.json','release_config.json','build_engine.sh','README.md','agreement.txt','agreement.en.txt','agreement.zh.txt','agreement.ar.txt'):
+            c.require((c.BASE/name).stat().st_size>0,'Missing resource: '+name)
+        report['checks']['resources']=True
+        d=c.Device(0x123456,'iPhone12,1','n104ap','iPhone 11')
+        f=c.Firmware('27.2.1','24B156','Customer Upgrade Install (IPSW)',5892)
+        e=c.analyse(SYNTHETIC)
+        c.require(c.calculate(e,d,f)==6733,'Cryptex regression')
+        c.require(c.analyse(SYNTHETIC+'\nStatus: Restore Finished\n').kind=='success','Success log must block retry')
+        c.require(x.restore_diagnostics(SYNTHETIC)['cryptex_mib']==6733,'Diagnostics regression')
+        p=c.Plan(d,f,6733,Path('test.ipsw'),Path('test.log'),Path('engine'),'hash',(1,2),'hash')
+        a=c.restore_args(p,Path('restore.log'))
+        c.require(f.variant in a and not any(q in a for q in ('-e','--erase','-y','--no-input','--ignore-errors')),'Unsafe restore arguments')
+        report['checks']['cryptex_mib']=6733
+        c.require(not s.state()['ready'] and not s.state()['standard_ready'] and not s.restore(True,AGREEMENT_VERSION)['ok'],'Unsafe initial state')
+        report['checks']['restore_gate']=True
+        c.require(x.panic_analysis('{"panicString":"userspace watchdog timeout: thermalmonitord"}')['recognized'],'Panic parser')
+        report['checks']['panic_parser']=True
+        c.require(all(s.agreement(l)['text'] for l in LANGUAGES),'Agreement resource missing')
+        report['checks']['languages']=list(LANGUAGES)
+        c.require(s.donation()['phone'] and s.international_donation()['available'],'Donation configuration missing')
+        report['checks']['donations']=True
+        if os.name=='nt':
+            import webview, clr_loader
+            report['checks']['windows_runtime_imports']=True
+        else:report['checks']['windows_runtime_imports']='not tested (non-Windows)'
+        report['ok']=True
+    except Exception:
+        report['error']=traceback.format_exc()
+    output.write_text(json.dumps(report,ensure_ascii=False,indent=2)+'\n',encoding='utf-8')
+    return 0 if report['ok'] else 1

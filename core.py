@@ -1,0 +1,296 @@
+"""SRecovery — local Windows workflow; no erase or automatic retries."""
+from pathlib import Path
+import os, re, sys, subprocess, zipfile, plistlib, json, urllib.request, hashlib, shutil, time
+from dataclasses import dataclass
+
+VERSION='1.2.1'
+BASE=Path(__file__).resolve().parent
+HOME=Path(os.environ.get('USERPROFILE', Path.home()))
+DATA=Path(os.environ.get('LOCALAPPDATA',HOME))/ 'SalmanTSPRecovery'
+MSYS=Path(r'C:\msys64')
+NO_WINDOW=getattr(subprocess,'CREATE_NO_WINDOW',0)
+NEW_CONSOLE=getattr(subprocess,'CREATE_NEW_CONSOLE',0)
+MARKER=b'IDEVICERESTORE_CRYPTEX_SIZE_MIB'
+COMMIT='60192e9'
+
+@dataclass(frozen=True)
+class Device:
+    ecid:int
+    product:str
+    board:str
+    name:str='iPhone'
+
+@dataclass(frozen=True)
+class Evidence:
+    kind:str
+    reason:str
+    build:str=''
+    ecids:tuple=()
+    declared:int=0
+    needed:int=0
+    free:int=0
+    update:bool=False
+    @property
+    def proposed(self): return self.declared + self.free - self.needed + 150
+
+@dataclass(frozen=True)
+class Firmware:
+    version:str
+    build:str
+    variant:str
+    real:int
+
+@dataclass(frozen=True)
+class Plan:
+    device:Device
+    fw:Firmware
+    value:int
+    ipsw:Path
+    log:Path
+    engine:Path
+    log_hash:str
+    ipsw_stat:tuple
+    engine_hash:str
+
+
+def require(ok,msg):
+    if not ok: raise ValueError(msg)
+
+def sha(p):
+    h=hashlib.sha256()
+    with Path(p).open('rb') as f:
+        for chunk in iter(lambda:f.read(1024*1024),b''): h.update(chunk)
+    return h.hexdigest()
+
+def read_log(path):
+    p=Path(path); require(p.is_file(),'Файл журнала не найден.')
+    require(p.stat().st_size<=100*1024*1024,'Журнал больше 100 МБ; выберите отдельную попытку.')
+    b=p.read_bytes()
+    if b.startswith((b'\xff\xfe',b'\xfe\xff')): return b.decode('utf-16',errors='replace')
+    if b[:4096].count(b'\x00')>100: return b.decode('utf-16-le',errors='replace')
+    return b.decode('utf-8-sig',errors='replace')
+
+def analyse(text):
+    # iTunes can append multiple sessions. Restrict to the latest host header.
+    starts=list(re.finditer(r'(?im)^.*?restore library built [^\n]*',text))
+    if starts: text=text[starts[-1].start():]
+    else:
+        starts=list(re.finditer(r'(?im)^.*?\bStart flash\s*$',text))
+        if starts: text=text[starts[-1].start():]
+    # Apple's host log may contain a copied older on-device log. Ignore it for current metrics.
+    cut=list(re.finditer(r'(?im)^.*?==== end of previous restore log ====\s*$',text))
+    current=text[cut[-1].end():] if cut else text
+    builds=re.findall(r'(?i)Software payload version:\s*([0-9]+[A-Z][0-9]+[a-z]?)',text)
+    if not builds: builds=re.findall(r'(?im)(?:Product Build:|BuildNumber\s*=>|new OS version:|Product BuildVersion:)\s*([0-9]+[A-Z][0-9]+[a-z]?)',current)
+    build=builds[-1] if builds else ''
+    ids=set()
+    for m in re.finditer(r'(?im)^(?:\[[^\n\]]+\]\s*)?\s*ECID:\s*(0x[0-9a-f]+|[0-9]+)\s*$',text):
+        s=m[1]; ids.add(int(s,16 if s.lower().startswith('0x') else 10))
+    update=bool(re.search(r'(?i)requested restore behavior:\s*Update|Customer Upgrade Install \(IPSW\)',text)) and not bool(re.search(r'(?i)requested restore behavior:\s*Erase',text))
+    if re.search(r'(?im)^.*Status:\s*Restore Finished\s*$',current):
+        return Evidence('success','В журнале уже есть успешное завершение. Повторный запуск заблокирован.',build,tuple(sorted(ids)))
+    terminal=list(re.finditer(r'(?im)^.*State is now set to error:.*$',current))
+    if terminal and not re.search(r'(?i)failed to install splat',current[terminal[-1].start():]):
+        return Evidence('unknown','Последняя ошибка хоста не подтверждает install_splat.',build,tuple(sorted(ids)))
+    splat=bool(re.search(r'(?i)failed to install splat',current))
+    failure=list(re.finditer(r'(?i)Failed preallocation[^\r\n]*?/mnt9/cryptex1/current/os\.dmg',current))
+    sizes=list(re.finditer(r'(?i)Size of Cryptex1,SystemOS is (\d+) MB',current))
+    pairs=list(re.finditer(r'(?i)SpaceNeededForRestore:\s*(\d+) MB\s*ContainerFreeSpace:\s*(\d+) MB',current))
+    if failure and sizes and pairs and splat:
+        f=failure[-1]; pp=[x for x in pairs if x.start()<f.start()]; ss=[x for x in sizes if pp and x.start()<pp[-1].start()]
+        if pp and ss and re.search(r'(?i)Failed preallocation due to space',current[f.start():]) and re.search(r'(?i)failed to install splat',current[f.start():]):
+            d=int(ss[-1][1]); n,fr=map(int,pp[-1].groups())
+            # Refuse mixed or stale metrics followed by another space check.
+            if pairs[-1].start()==pp[-1].start() and sizes[-1].start()==ss[-1].start():
+                return Evidence('confirmed','Недостаток места при выделении Cryptex подтверждён.',build,tuple(sorted(ids)),d,n,fr,update)
+    if splat or failure or re.search(r'(?i)Unable to restore iDevice\s*\(-100\)',current):
+        return Evidence('suspected','Сбой установки обнаружен, но доказательств и чисел для безопасного расчёта недостаточно.',build,tuple(sorted(ids)))
+    return Evidence('unknown','Подтверждённая ошибка Cryptex в последней попытке не найдена.',build,tuple(sorted(ids)))
+
+def parse_device(out):
+    d={k:v.strip() for k,v in re.findall(r'(?m)^([A-Z]+):\s*([^\r\n]+)',out)}
+    require(d.get('MODE','').lower()=='recovery','Нужен iPhone в Recovery Mode. Не переводите исправный телефон в Recovery для теста.')
+    require(re.fullmatch(r'0x[0-9a-fA-F]+',d.get('ECID','')) and re.fullmatch(r'iPhone\d+,\d+',d.get('PRODUCT','')) and re.fullmatch(r'[A-Za-z0-9]+',d.get('MODEL','')),'Не удалось однозначно определить iPhone.')
+    return Device(int(d['ECID'],16),d['PRODUCT'],d['MODEL'],d.get('NAME','iPhone'))
+
+def firmware(path,device):
+    p=Path(path); require(p.is_file() and p.suffix.lower()=='.ipsw','Выберите оригинальный файл IPSW.')
+    with zipfile.ZipFile(p) as z:
+        x=z.getinfo('BuildManifest.plist'); require(x.file_size<32*1024*1024,'Необычный BuildManifest.')
+        m=plistlib.loads(z.read(x))
+    require(device.product in m.get('SupportedProductTypes',[]),'IPSW не соответствует модели телефона.')
+    found=set()
+    for item in m.get('BuildIdentities',[]):
+        i=item.get('Info',{})
+        if i.get('DeviceClass','').lower()==device.board.lower() and i.get('RestoreBehavior','').lower()=='update':
+            size=i.get('Cryptex1,SystemOSSize'); variant=i.get('Variant','')
+            if isinstance(size,int) and size>0 and variant=='Customer Upgrade Install (IPSW)': found.add((size,variant))
+    require(len(found)==1,'Не найден однозначный Customer Upgrade Install для платы.')
+    size,var=found.pop(); return Firmware(str(m['ProductVersion']),str(m['ProductBuildVersion']),var,size)
+
+def calculate(e,d,f):
+    require(e.kind=='confirmed',e.reason)
+    require(e.ecids==(d.ecid,), 'ECID в журнале не подтверждает именно подключённый телефон. Нужен подробный оригинальный журнал.')
+    require(e.update,'Журнал не подтверждает режим Update.')
+    require(e.build and e.build.lower()==f.build.lower(),'Номер сборки в журнале не совпадает с IPSW.')
+    require(e.declared==f.real,'Журнал уже использовал другой размер Cryptex или другую прошивку. Автоматический повтор запрещён.')
+    # Conservative preview envelope; other cases require manual specialist review.
+    require(0<e.needed<=e.free and 0<e.proposed-f.real<=2048,'Расчёт вне консервативного диапазона этой версии. Нужен ручной анализ.')
+    return e.proposed
+
+def env_for(root):
+    env=os.environ.copy(); env.pop(MARKER.decode(),None)
+    msys=next((x for x in Path(root).parents if (x/'mingw64/bin').is_dir()),MSYS)
+    env['PATH']=os.pathsep.join([str(Path(root)/'deps/bin'),str(msys/'mingw64/bin'),env.get('PATH','')]); return env
+
+def command(args,env=None,timeout=60):
+    p=subprocess.run([str(x) for x in args],env=env,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,timeout=timeout,creationflags=NO_WINDOW)
+    return p.returncode,p.stdout.decode('utf-8',errors='replace')
+
+def default_engine():
+    home=MSYS/'home'
+    try:
+        candidates=[p/'iphone-recovery' for p in home.iterdir()]+[p/'salmantsp-recovery-engine-v03' for p in home.iterdir()]+[p/'pcalman-recovery-engine-v02' for p in home.iterdir()]
+        for p in candidates:
+            if (p/'deps/bin/idevicerestore.exe').is_file(): return p
+    except OSError: pass
+    return home/os.environ.get('USERNAME','user')/'salmantsp-recovery-engine-v03'
+
+def engine_bin(root): return Path(root)/'deps/bin/idevicerestore.exe'
+
+def check_engine(root):
+    exe=engine_bin(root); ir=Path(root)/'deps/bin/irecovery.exe'
+    require(exe.is_file() and ir.is_file(),'Движок не готов. Нажмите «Подготовить движок».')
+    require(MARKER in exe.read_bytes(),'Маркер оригинального патча не обнаружен.')
+    rc,out=command([exe,'--version'],env_for(root),20)
+    require(rc==0 and COMMIT in out,'Версия движка отличается от проверенной сборки или не запускается.')
+    return out.strip()
+
+def get_device(root):
+    rc,out=command([Path(root)/'deps/bin/irecovery.exe','-q'],env_for(root),30)
+    require(rc==0,'iPhone не обнаружен. Проверьте Recovery, кабель, USB и драйверы Apple. Не заменяйте драйверы вслепую.')
+    return parse_device(out)
+
+def get_fingerprint(p):
+    s=Path(p).stat(); return (s.st_size,s.st_mtime_ns)
+
+def sign_info(product,build):
+    # Public third-party catalog; no ECID, serial, or logs are sent.
+    require(re.fullmatch(r'iPhone\d+,\d+',product),'Неверная модель.')
+    req=urllib.request.Request('https://api.ipsw.me/v4/device/'+product+'?type=ipsw',headers={'User-Agent':'SalmanTSP-Recovery/0.2'})
+    with urllib.request.urlopen(req,timeout=18) as res: data=json.loads(res.read(4*1024*1024))
+    rows=[f for f in data.get('firmwares',[]) if str(f.get('buildid','')).lower()==build.lower()]
+    require(len(rows)==1 and rows[0].get('signed') is True,'Каталог IPSW.me не подтверждает, что эта сборка подписывается. Запуск заблокирован.')
+    return rows[0]
+
+def verify_local_ipsw(path,row):
+    p=Path(path); size=int(row.get('filesize',0)); require(size>0 and p.stat().st_size==size,'Размер IPSW не совпадает с каталогом.')
+    expected=str(row.get('sha256sum','')).lower(); algorithm='sha256'
+    if not re.fullmatch(r'[a-f0-9]{64}',expected):expected=str(row.get('sha1sum','')).lower(); algorithm='sha1'
+    require(re.fullmatch(r'[a-f0-9]{64}' if algorithm=='sha256' else r'[a-f0-9]{40}',expected),'Каталог не предоставляет контрольную сумму.')
+    before=get_fingerprint(p); h=hashlib.new(algorithm)
+    with p.open('rb') as f:
+        for chunk in iter(lambda:f.read(4*1024*1024),b''):h.update(chunk)
+    require(h.hexdigest()==expected and get_fingerprint(p)==before,'Контрольная сумма IPSW не совпадает или файл изменился.')
+
+def make_plan(root,ipsw,log,online=True):
+    root,ipsw,log=map(lambda x:Path(x).resolve(),(root,ipsw,log))
+    check_engine(root); d=get_device(root); f=firmware(ipsw,d)
+    before=sha(log); e=analyse(read_log(log)); require(sha(log)==before,'Журнал изменился во время проверки.')
+    value=calculate(e,d,f)
+    stat=get_fingerprint(ipsw)
+    if online: verify_local_ipsw(ipsw,sign_info(d.product,f.build))
+    exe=engine_bin(root); before_exe=sha(exe)
+    rc,out=command([exe,'--no-action','-i',hex(d.ecid),'--variant',f.variant,ipsw],env_for(root),90)
+    require(rc==0 and 'Found device in Recovery mode' in out and d.product in out,'Предварительная проверка idevicerestore не прошла.')
+    require(sha(exe)==before_exe and get_fingerprint(ipsw)==stat,'Файлы изменились во время проверки.')
+    return Plan(d,f,value,ipsw,log,root,before,stat,before_exe)
+
+def restore_args(plan,logfile):
+    return [str(engine_bin(plan.engine)),'-d','-P','-i',hex(plan.device.ecid),'--variant',plan.fw.variant,'--logfile='+str(logfile),str(plan.ipsw)]
+
+def revalidate(plan):
+    require(get_device(plan.engine)==plan.device,'Подключён другой телефон или изменился режим.')
+    require(sha(plan.log)==plan.log_hash and get_fingerprint(plan.ipsw)==plan.ipsw_stat and sha(engine_bin(plan.engine))==plan.engine_hash,'После диагностики изменились файлы. Повторите проверку.')
+    require(firmware(plan.ipsw,plan.device)==plan.fw,'Изменился BuildManifest.')
+    verify_local_ipsw(plan.ipsw,sign_info(plan.device.product,plan.fw.build))
+    require(get_device(plan.engine)==plan.device,'Телефон изменился во время проверки IPSW.')
+    require(shutil.disk_usage(DATA).free>=2*plan.ipsw_stat[0], 'Недостаточно места в рабочей папке. Освободите хотя бы два размера IPSW.')
+
+def launch_restore(plan):
+    require(os.name=='nt','Реальное восстановление доступно только на Windows.')
+    DATA.mkdir(parents=True,exist_ok=True); revalidate(plan)
+    run=DATA/'sessions'/time.strftime('%Y%m%d-%H%M%S'); run.mkdir(parents=True,exist_ok=False)
+    logfile=run/'restore.log'; env=env_for(plan.engine); env[MARKER.decode()]=str(plan.value)
+    # Native console preserves every upstream safety prompt. No stdin automation.
+    proc=subprocess.Popen(restore_args(plan,logfile),env=env,cwd=run,creationflags=NEW_CONSOLE)
+    return proc,logfile
+
+def candidate_roots(extra=None):
+    roam=Path(os.environ.get('APPDATA',HOME/'AppData/Roaming')); local=Path(os.environ.get('LOCALAPPDATA',HOME/'AppData/Local'))
+    program=Path(os.environ.get('PROGRAMDATA',r'C:\ProgramData'))
+    roots=[roam/'Apple Computer/iTunes/iPhone Updater Logs',roam/'Apple Computer/Logs',local/'Apple Computer/Logs',HOME/'Apple/Logs',program/'Apple Computer/iTunes',roam/'3uTools',local/'3uTools',program/'3uTools',Path(r'C:\3uTools'),Path(r'D:\3uTools'),Path(os.environ.get('ProgramFiles(x86)',r'C:\Program Files (x86)'))/'3uTools',Path(os.environ.get('ProgramFiles',r'C:\Program Files'))/'3uTools',DATA/'sessions']
+    if extra: roots.append(Path(extra))
+    return roots
+
+def discover_logs(extra=None):
+    found={}
+    for root in candidate_roots(extra):
+        if not root.is_dir(): continue
+        for folder,dirs,files in os.walk(root,followlinks=False):
+            depth=len(Path(folder).relative_to(root).parts)
+            dirs[:]=[d for d in dirs if depth<4 and d.lower() not in {'firmware','download','downloads','backup','mobilesync','cache','app','apps','iphone temporary files'}]
+            for f in files:
+                p=Path(folder)/f
+                if p.suffix.lower() not in {'.log','.txt','.md'} and not re.search(r'(?i)iphoneupdater|restore.*log',f): continue
+                try:
+                    if 0<p.stat().st_size<=100*1024*1024: found[p.resolve()]=p.stat().st_mtime
+                except OSError: pass
+    return sorted(found,key=found.get,reverse=True)[:100]
+
+def discover_ipsw(product='',build=''):
+    dirs=[DATA/'firmware',HOME/'Downloads',HOME/'Desktop',HOME/'AppData/Roaming/Apple Computer/iTunes/iPhone Software Updates',Path(r'C:\3uTools\Firmware'),Path(r'D:\3uTools\Firmware')]
+    found=[]
+    for root in dirs:
+        if root.is_dir():
+            found.extend(p for p in root.glob('*.ipsw') if (not product or product.lower() in p.name.lower()) and (not build or build.lower() in p.name.lower()))
+    return sorted(set(found),key=lambda p:p.stat().st_mtime,reverse=True)
+
+def download_firmware(device,build,notify=lambda x:None):
+    from urllib.parse import urlparse
+    import tempfile
+    row=sign_info(device.product,build)
+    def apple_url(url):
+        u=urlparse(url); host=(u.hostname or '').lower()
+        require(u.scheme=='https' and (host.endswith('.apple.com') or host.endswith('.cdn-apple.com')) and not u.username and not u.password,'URL прошивки не относится к HTTPS CDN Apple.')
+        return u
+    url=row.get('url',''); u=apple_url(url)
+    filename=u.path.rsplit('/',1)[-1]; require(re.fullmatch(r'[A-Za-z0-9_,.\-]+\.ipsw',filename,re.I),'Неожиданное имя IPSW.')
+    size=int(row.get('filesize',0)); require(0<size<40*1024**3,'Неизвестный или необычный размер IPSW.')
+    expected=str(row.get('sha256sum','')).lower(); algorithm='sha256'
+    if not re.fullmatch(r'[a-f0-9]{64}',expected):expected=str(row.get('sha1sum','')).lower(); algorithm='sha1'
+    require(re.fullmatch(r'[a-f0-9]{64}' if algorithm=='sha256' else r'[a-f0-9]{40}',expected),'Каталог не предоставляет контрольную сумму.')
+    dest=DATA/'firmware'; dest.mkdir(parents=True,exist_ok=True); final=dest/filename
+    require(not final.exists(),'Файл уже существует. Выберите его через «…»; перезапись запрещена.')
+    require(shutil.disk_usage(dest).free>=size*3,'Недостаточно места для скачивания и последующей работы.')
+    class Redirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self,req,fp,code,msg,headers,newurl):
+            apple_url(newurl);return super().redirect_request(req,fp,code,msg,headers,newurl)
+    opener=urllib.request.build_opener(Redirect()); h=hashlib.new(algorithm); total=0; last=0
+    fd,tmp=tempfile.mkstemp(prefix='download-',suffix='.partial',dir=dest)
+    try:
+        with os.fdopen(fd,'wb') as f, opener.open(urllib.request.Request(url,headers={'User-Agent':'SalmanTSP-Recovery/0.2'}),timeout=60) as res:
+            apple_url(res.geturl())
+            while True:
+                b=res.read(1024*1024)
+                if not b:break
+                total+=len(b);require(total<=size,'Сервер прислал больше ожидаемого размера.');f.write(b);h.update(b)
+                if time.monotonic()-last>4:notify(f'IPSW: {total/1024**3:.2f} / {size/1024**3:.2f} ГиБ');last=time.monotonic()
+        require(total==size and h.hexdigest()==expected,'Размер или контрольная сумма IPSW не совпадают.')
+        require(not final.exists(),'Файл появился во время загрузки. Перезапись запрещена.')
+        os.rename(tmp,final)
+        try:require(firmware(final,device).build.lower()==build.lower(),'Загружена другая сборка.')
+        except Exception:final.unlink();raise
+        return final
+    finally:
+        if os.path.exists(tmp):os.unlink(tmp)

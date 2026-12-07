@@ -1,0 +1,78 @@
+import json, tempfile, unittest, time
+from unittest.mock import patch, Mock
+from pathlib import Path
+import core as c
+import extensions as x
+from app import Studio, AGREEMENT_VERSION
+
+class TestExtensions(unittest.TestCase):
+    def test_cryptex_regression(self):
+        text=(c.BASE/'tests/sample_log.txt').read_text();d=x.restore_diagnostics(text)
+        self.assertEqual(d['state'],'confirmed');self.assertEqual(d['cryptex_mib'],6733)
+    def test_4013_hint_only(self):
+        d=x.restore_diagnostics('ERROR: 4013');self.assertEqual(d['hints'][0]['code'],'4013');self.assertIsNone(d['cryptex_mib'])
+    def test_old_error_not_current(self):
+        d=x.restore_diagnostics('restore library built A\nError: 4013\nrestore library built B\nError: 3194');self.assertEqual([x['code'] for x in d['hints']],['3194'])
+    def test_panic_json(self):
+        t=json.dumps({'os_version':'iOS 18'})+'\n'+json.dumps({'product':'iPhone12,1','panicString':'userspace watchdog timeout: thermalmonitord; Missing sensor(s): mic1'})
+        d=x.panic_analysis(t);self.assertTrue(d['recognized']);self.assertIn('mic1',d['sensor_codes']);self.assertIn('thermalmonitord',[y['marker'] for y in d['hints']])
+    def test_no_panic_false_positive(self):self.assertFalse(x.panic_analysis('baseband SEP watchdog in random report')['recognized'])
+    def test_one_device_required(self):
+        with patch.object(x,'run',return_value='a'*40+'\n'+'b'*40):
+            with self.assertRaises(ValueError):x.normal_id('root')
+    def test_recovery_mode_target(self):
+        d=c.Device(123,'iPhone12,1','n104ap');
+        with patch.object(c,'get_device',return_value=d),patch.object(x,'run',return_value='OK') as r:
+            x.change_mode('root','exit_recovery');r.assert_called_once_with('root','irecovery',['-i',hex(123),'-n'])
+    def test_copy_keeps_logs(self):
+        with tempfile.TemporaryDirectory() as t,patch.object(x,'normal_id',return_value='a'*40),patch.object(x,'run',return_value='') as r:
+            x.copy_panics('root',Path(t)/'logs');self.assertIn('-k',r.call_args.args[2])
+    def test_backup_encryption_required(self):
+        with tempfile.TemporaryDirectory() as t,patch.object(x,'normal_id',return_value='a'*40),patch.object(x,'run',return_value='false'),patch.object(x.subprocess,'Popen') as p:
+            with self.assertRaises(ValueError):x.encrypted_backup('root',Path(t)/'copy')
+            p.assert_not_called();self.assertFalse((Path(t)/'copy').exists())
+    def test_history_no_data_claim(self):
+        with tempfile.TemporaryDirectory() as t,patch.object(c,'DATA',Path(t)):
+            p=Path(t)/'sessions/one';p.mkdir(parents=True);(p/'restore.log').write_text('Status: Restore Finished\n');h=x.session_history();self.assertEqual(h['finished'],1);self.assertIn('data not verified',h['sessions'][0]['result'])
+    def test_updates_not_configured(self):
+        with patch('urllib.request.urlopen') as u:
+            with self.assertRaises(ValueError):x.release_check('')
+            u.assert_not_called()
+    def test_unknown_utility(self):self.assertFalse(Studio().utility('shell')['ok'])
+    def test_busy_utility(self):s=Studio();s._busy=True;self.assertFalse(s.utility('history')['ok'])
+    def test_standard_requires_plan(self):self.assertFalse(Studio().standard_restore(True,AGREEMENT_VERSION)['ok'])
+    def test_standard_wrong_consent(self):s=Studio();s._standard_plan=Mock();self.assertFalse(s.standard_restore('yes',AGREEMENT_VERSION)['ok'])
+    def test_utility_invalidates_plans(self):
+        s=Studio();s._plan=Mock();s._standard_plan=Mock()
+        with patch.object(s,'_job',return_value={'ok':True}):self.assertTrue(s.utility('history')['ok'])
+        self.assertFalse(s.state()['ready']);self.assertFalse(s.state()['standard_ready'])
+    def test_international_disabled(self):
+        with tempfile.TemporaryDirectory() as t,patch.object(c,'BASE',Path(t)):
+            (Path(t)/'donation.json').write_text('{}');self.assertFalse(Studio().international_donation()['available'])
+    def test_international_reject_bad_domain(self):
+        with tempfile.TemporaryDirectory() as t,patch.object(c,'BASE',Path(t)):
+            (Path(t)/'donation.json').write_text(json.dumps({'international_url':'https://boosty.to.evil.test/'}));self.assertFalse(Studio().international_donation()['available'])
+    def test_standard_cryptex_blocked(self):
+        d=c.Device(0x123456,'iPhone12,1','n104ap');f=c.Firmware('27.2.1','24B156','Customer Upgrade Install (IPSW)',5892)
+        with patch.object(c,'check_engine'),patch.object(c,'get_device',return_value=d),patch.object(c,'firmware',return_value=f),patch.object(c,'sign_info') as sign:
+            with self.assertRaises(ValueError):x.standard_plan('root','fw',c.BASE/'tests/sample_log.txt')
+            sign.assert_not_called()
+    def test_standard_preflight_valid(self):
+        d=c.Device(0x123456,'iPhone12,1','n104ap');f=c.Firmware('27.2.1','24B156','Customer Upgrade Install (IPSW)',5892)
+        with tempfile.TemporaryDirectory() as t:
+            log=Path(t)/'log.txt';log.write_text('restore library built X\nECID: 0x123456\nSoftware payload version: 24B156\nrequested restore behavior: Update\nState is now set to error: interrupted\n');fw=Path(t)/'fw.ipsw';fw.write_bytes(b'fw');exe=Path(t)/'exe';exe.write_bytes(b'exe')
+            with patch.object(c,'check_engine'),patch.object(c,'get_device',return_value=d),patch.object(c,'firmware',return_value=f),patch.object(c,'sign_info',return_value={}),patch.object(c,'verify_local_ipsw'),patch.object(c,'engine_bin',return_value=exe),patch.object(c,'command',return_value=(0,'Found device in Recovery mode\niPhone12,1')):
+                p=x.standard_plan(t,fw,log);self.assertEqual(p.value,0);self.assertNotIn('--erase',c.restore_args(p,log))
+    def test_resume_download(self):
+        import hashlib,io
+        data=b'abcdefghij';digest=hashlib.sha256(data).hexdigest();url='https://updates.cdn-apple.com/test.ipsw'
+        d=c.Device(1,'iPhone12,1','n104ap');f=c.Firmware('27.2.1','24B156','Customer Upgrade Install (IPSW)',5892)
+        class R(io.BytesIO):
+            def geturl(self):return url
+            def getcode(self):return 206
+            headers={'Content-Range':'bytes 4-9/10'}
+        with tempfile.TemporaryDirectory() as t,patch.object(c,'DATA',Path(t)),patch.object(c,'sign_info',return_value={'url':url,'filesize':10,'sha256sum':digest}),patch.object(c,'firmware',return_value=f),patch('urllib.request.build_opener') as op:
+            root=Path(t)/'firmware';root.mkdir();partial=root/('test.ipsw.'+digest+'.partial');partial.write_bytes(data[:4]);op.return_value.open.return_value=R(data[4:]);out=x.resumable_download(d,'24B156');self.assertEqual(out.read_bytes(),data);self.assertFalse(partial.exists());self.assertEqual(op.return_value.open.call_args.args[0].get_header('Range'),'bytes=4-')
+    def test_installer_reject_nonwindows(self):
+        if x.os.name!='nt':
+            with self.assertRaises(ValueError):x.inspect_installer('fake.exe')

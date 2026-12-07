@@ -1,0 +1,39 @@
+# SRecovery 1.2.1 — release review
+
+## Executed in the Linux review environment
+
+- 71 Python unittest cases: PASS. Includes original 55 checks, new donation cases, packaged resource self-test, discovery, restore preflight, exact recovery command/environment (mocked subprocess), no override in Standard Update (mocked), success/failure logging, Normal information, targeted mode changes, backup manifest checks, catalog/update and firmware inventory. Device and network operations in these tests use controlled mock responses, not physical hardware.
+- Chromium + Playwright: PASS. Real local Python bridge for state, language, agreements, donation config, history. 14 sections; all 17 tool buttons dispatched to a mocked bridge; RU/EN/ZH/AR, RTL, agreement, explicit confirmation gate, startup restore blocked, no demo controls, Boosty visible and mock browser opening triggered by click, copy button with mock clipboard, no JavaScript errors.
+- `python app.py --self-test`: PASS on sources; native/frozen Windows imports explicitly untested. Build requires the same check to pass on the frozen Windows EXE before Setup compilation.
+- Python syntax compilation and `bash -n build_engine.sh`: PASS.
+- Original Apple iTunes case log: confirmed, Update, one matching ECID, 24B156; 5892 + 6942 - 6251 + 150 = 6733 MiB. Original 3uTools log: suspected only, no valid numbers; does not authorize Cryptex recovery alone. No real identifiers/logs included.
+- Compared with v1.2.0: core.py identical after ignoring VERSION; build_engine.sh and extensions.py byte-for-byte identical. The GUI has a stricter support link, Windows single-instance guard, and missing-window rejection before recovery. No change to original Cryptex formula, launch arguments, preflight or engine compilation.
+- Public Boosty URL opened and resolved to SalmanTSP creator page with Donate visible. No payment attempted or verified.
+
+## Module-by-module verification status
+
+| Module | Verified here | Still needs native acceptance |
+|---|---|---|
+| Engine setup | shell syntax, unchanged script, revision references | fresh MSYS2 install, compile, USB driver compatibility |
+| Device / USB | parser, single target, mocked commands, UI | actual Normal, Recovery, DFU, PnP |
+| Logs / diagnostics | real case, synthetic error codes, discovery | variations of actual Apple Devices and 3uTools logs |
+| Panic Analyzer | synthetic JSON/text cases, no false-positive case | real varied panic-full logs and copying from device |
+| Firmware | synthetic IPSW manifest/hash, unsigned block, inventory and mock range download | actual signed IPSW catalog, download/resume, integrity on large files |
+| Cryptex recovery | real-log calculation, mock preflight/revalidation, exact args/environment, consent gate, result parser | full real GUI recovery on separate affected test device |
+| Standard Update | mocked preflight, known-error block, no override | actual supported separate test device |
+| Backups | encryption gate and mocked Manifest.plist, UI | encrypted backup and independent restore test |
+| History/export | local session analysis, UI, source review | real exports and Windows dialogs |
+| Updates | unconfigured guard, mock GitHub response, UI | configure official repository, live requests, actual Authenticode |
+| Donations | public page, exact URL validation, mock open/copy, UI languages | real Windows clipboard/browser, foreign payment and payout |
+| Installer | static script review, WebView2 registry check verified against docs | compile, install, launch, upgrade, uninstall and publisher signing |
+
+## Remaining blockers
+
+Linux environment has no native Windows toolchain/Wine/PyInstaller Windows runtime; direct network access to source servers failed DNS. No SRecovery.exe or Setup.exe was compiled or executed here. The original patch checkout is not yet pinned to the original device-tested revision; official GitHub repo, author distribution license, real Windows acceptance, and signing are outstanding. Inno Setup/PyInstaller and actual USB operations cannot be marked PASS here. See Windows checklist. Do not publish as fully verified.
+
+## Publication package review
+
+- The author reported successful Windows EXE compilation, packaged self-test and Inno Setup compilation. The original build scripts then failed at checksum generation; the author was given a .NET workaround.
+- Publication source fixes: explicit UTF-8 test read and Python SHA256 helper; installer script includes the proposed MIT license. All 71 source unit tests pass in Linux after these changes. The updated build scripts and installer have not been recompiled on Windows here. Runtime source, UI and engine build script are byte-for-byte unchanged from the original 1.2.1 archive.
+- The existing author-built installer predates the new documentation and MIT notice. Rebuild before public distribution under the MIT license. No new native USB or GUI recovery test has been performed.
+- The original patch revision and GitHub repository configuration remain outstanding. Use a draft release until review and acceptance are complete.

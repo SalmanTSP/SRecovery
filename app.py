@@ -1,0 +1,376 @@
+"""SRecovery. Local native WebView2 window and controlled recovery backend."""
+import os, sys, threading, time, subprocess, webbrowser, traceback, json, re
+from datetime import datetime, timezone
+from pathlib import Path
+from dataclasses import asdict
+import core as c
+import extensions as x
+
+AGREEMENT_VERSION='1.1'
+LANGUAGES=('ru','en','zh','ar')
+TRANSLATIONS=json.loads((c.BASE/'translations.json').read_text(encoding='utf-8'))
+
+def load_language():
+    try:
+        value=json.loads((c.DATA/'preferences.json').read_text(encoding='utf-8')).get('language')
+        return value if value in LANGUAGES else 'ru'
+    except (OSError,ValueError,AttributeError):return 'ru'
+
+
+class Studio:
+    def __init__(self):
+        self._language=load_language(); self._lock=threading.RLock(); self._window=None; self._plan=None; self._device=None; self._evidence=None
+        self._busy=False; self._proc=None; self._lines=[]; self._seq=0; self._logs=[]; self._extra=None
+        self._paths={'engine':str(c.default_engine()),'log':'','ipsw':''}; self._stage='Готово к диагностике'; self._engine_ready=False; self._result=''; self._fw=''; self._progress=None
+        self._tools={};self._standard_plan=None
+        self._write('SRecovery · локальная диагностика. Начните с проверки движка.')
+    def _tr(self,text):
+        return TRANSLATIONS.get(text,{}).get(self._language,text)
+    def set_language(self,language):
+        if language not in LANGUAGES:return {'ok':False}
+        with self._lock:
+            self._language=language
+            try:
+                c.DATA.mkdir(parents=True,exist_ok=True)
+                tmp=c.DATA/'preferences.tmp';tmp.write_text(json.dumps({'language':language}),encoding='utf-8');tmp.replace(c.DATA/'preferences.json')
+            except OSError:return {'ok':False}
+        return {'ok':True}
+    def donation(self):
+        try:
+            obj=json.loads((c.BASE/'donation.json').read_text(encoding='utf-8'))
+            phone=obj.get('phone','');bank=obj.get('bank','')
+            if not isinstance(phone,str) or not re.fullmatch(r'\+?[0-9][0-9 ()-]{6,23}',phone) or not 7<=len(re.sub(r'[^0-9]','',phone))<=15:return {'phone':'','bank':''}
+            return {'phone':phone,'bank':bank[:120] if isinstance(bank,str) else ''}
+        except (OSError,ValueError,AttributeError):return {'phone':'','bank':''}
+    def copy_donation(self):
+        phone=self.donation()['phone']
+        if not phone or os.name!='nt':return {'ok':False}
+        try:
+            cmd="Set-Clipboard -Value ([Console]::In.ReadToEnd())"
+            r=subprocess.run(['powershell.exe','-NoProfile','-NonInteractive','-Command',cmd],input=phone,text=True,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,creationflags=c.NO_WINDOW,timeout=10)
+            return {'ok':r.returncode==0}
+        except (OSError,subprocess.SubprocessError):return {'ok':False}
+    def _write(self,text,level='info'):
+        with self._lock:
+            for line in str(text).splitlines():
+                self._seq+=1; self._lines.append({'id':self._seq,'text':line,'level':level})
+            self._lines=self._lines[-700:]
+    def _clear(self):
+        self._plan=None; self._standard_plan=None; self._result=''; self._progress=None; self._fw=''
+    def state(self,after=0):
+        with self._lock:
+            e=self._evidence; d=self._device; p=self._plan
+            return {'tools':dict(self._tools),'standard_ready':bool(self._standard_plan and not self._busy),'language':self._language,'busy':self._busy,'stage':self._stage,'engine_ready':self._engine_ready,'paths':dict(self._paths),'device':{'name':d.name,'product':d.product,'board':d.board} if d else None,'evidence':({**asdict(e),'ecids':[], 'proposed':e.proposed if e.kind=='confirmed' else None} if e else None),'firmware':self._fw,'ready':bool(p and not self._busy),'result':self._result,'progress':self._progress,'logs':list(self._logs),'lines':[x for x in self._lines if x['id']>int(after)],'seq':self._seq}
+    def _job(self,title,fn):
+        with self._lock:
+            if self._busy:return {'ok':False,'error':'Дождитесь завершения операции.'}
+            self._busy=True; self._stage=title; self._progress=None
+        def run():
+            try:
+                fn()
+                with self._lock:self._stage='Операция завершена'
+            except Exception as e:
+                with self._lock:self._plan=None; self._standard_plan=None; self._stage='Требуется проверка'; self._result='Остановлено'
+                self._write(str(e),'warn')
+            finally:
+                with self._lock:self._busy=False; self._proc=None
+        threading.Thread(target=run,daemon=True).start(); return {'ok':True}
+    def _dialog(self,kind):
+        import webview
+        D=getattr(webview,'FileDialog',None)
+        folder=kind in ('engine','folder'); save=kind=='report'
+        mode=(D.FOLDER if folder else D.SAVE if save else D.OPEN) if D else (webview.FOLDER_DIALOG if folder else webview.SAVE_DIALOG if save else webview.OPEN_DIALOG)
+        kw={}
+        if kind=='ipsw':kw['file_types']=('Apple IPSW (*.ipsw)', 'All files (*.*)')
+        if kind=='package':kw['file_types']=('Installer (*.exe)', 'All files (*.*)')
+        if kind=='panic':kw['file_types']=('Panic (*.ips;*.panic;*.log;*.txt)', 'All files (*.*)')
+        if kind=='log':kw['file_types']=('Logs (*.log;*.txt;*.md)', 'All files (*.*)')
+        if save:kw.update(save_filename='SalmanTSP-summary.txt',file_types=('Text (*.txt)',))
+        r=self._window.create_file_dialog(mode,**kw)
+        return (r[0] if isinstance(r,(tuple,list)) else r) if r else None
+    def browse(self,kind):
+        if kind not in ('engine','log','ipsw','folder'):return {'ok':False}
+        with self._lock:
+            if self._busy:return {'ok':False}
+        p=self._dialog(kind)
+        if not p:return {'ok':False}
+        with self._lock:
+            if self._busy:return {'ok':False}
+            self._clear()
+            if kind=='folder':self._extra=p
+            else:
+                self._paths[kind]=p
+                if kind=='engine':self._engine_ready=False; self._device=None
+                if kind=='log':self._evidence=None
+        if kind=='folder':return self.action('logs')
+        if kind=='log':return self.action('analyse')
+        return {'ok':True}
+    def select_log(self,index):
+        with self._lock:
+            if self._busy or not isinstance(index,int) or not 0<=index<len(self._logs):return {'ok':False}
+            self._clear();self._paths['log']=self._logs[index]['path'];self._evidence=None
+        return self.action('analyse')
+    def action(self,name):
+        jobs={'setup':('Подготовка движка',self._setup),'detect':('Проверка USB',self._detect),'logs':('Поиск журналов',self._find_logs),'analyse':('Анализ журнала',self._analyse),'find_ipsw':('Поиск IPSW',self._find_ipsw),'download':('Загрузка IPSW',self._download),'check':('Предварительная проверка',self._check),'auto':('Автоматическая диагностика',self._auto)}
+        if name in ('setup','download') and self._window is not None:
+            prompt='Проверить или установить движок? При сборке отключите iPhone. Нужен интернет.' if name=='setup' else 'Загрузить оригинальную IPSW? Размер может превышать 10 ГБ.'
+            if not self._window.create_confirmation_dialog('SRecovery',self._tr(prompt)):return {'ok':False}
+        with self._lock:
+            if self._busy:return {'ok':False,'error':'Операция уже выполняется.'}
+            if name not in jobs:return {'ok':False,'error':'Неизвестная операция.'}
+            self._clear()
+            if name in ('detect','auto','setup'): self._device=None
+            if name in ('analyse','auto'):self._evidence=None
+            title,fn=jobs[name];return self._job(title,fn)
+    def _setup(self):
+        root=Path(self._paths['engine'])
+        try: v=c.check_engine(root)
+        except (ValueError,OSError,subprocess.SubprocessError):
+            c.require(os.name=='nt','Сборка движка доступна на Windows.')
+            bash=c.MSYS/'usr/bin/bash.exe'; env=os.environ.copy();env.update(MSYSTEM='MINGW64',CHERE_INVOKING='1')
+            def stream(args,environment=None):
+                p=subprocess.Popen(list(map(str,args)),env=environment,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,creationflags=c.NO_WINDOW)
+                for line in iter(p.stdout.readline,b''):self._write(line.decode('utf-8',errors='replace'))
+                c.require(p.wait()==0,'Сборка прервана. Проверьте журнал, интернет и обновление MSYS2.')
+            if not bash.is_file():
+                stream(['winget','install','--id','MSYS2.MSYS2','--exact','--accept-package-agreements','--accept-source-agreements'])
+                c.require(bash.is_file(),'MSYS2 не найден в C:\\msys64.')
+                try:stream([bash,'--login','-c','pacman -Syu --noconfirm'],env)
+                except ValueError:self._write('Повторная проверка обновлений MSYS2.','warn')
+                stream([bash,'--login','-c','pacman -Syu --noconfirm'],env)
+            stream([bash,'--login','-c','bash "$(cygpath -u "$1")"','salmantsp',c.BASE/'build_engine.sh'],env)
+            rc,out=c.command([bash,'--login','-c','cygpath -w "$HOME/salmantsp-recovery-engine-v03"'],env)
+            c.require(rc==0 and out.strip(),'Не найден каталог движка.');root=Path(out.strip().splitlines()[-1]);v=c.check_engine(root)
+        with self._lock:self._paths['engine']=str(root);self._engine_ready=True
+        self._write(v,'ok')
+    def _detect(self):
+        root=self._paths['engine'];c.check_engine(root)
+        with self._lock:self._engine_ready=True
+        d=c.get_device(root)
+        with self._lock:self._device=d
+        self._write(f'{d.name} · {d.product} · {d.board} · Recovery','ok')
+    def _find_logs(self):
+        rows=[]
+        for p in c.discover_logs(self._extra):
+            try:
+                e=c.analyse(c.read_log(p))
+                if e.kind in ('confirmed','suspected','success'):
+                    rows.append({'path':str(p),'name':p.name,'kind':e.kind,'build':e.build,'date':time.strftime('%d.%m %H:%M',time.localtime(p.stat().st_mtime))})
+            except (OSError,ValueError):pass
+        with self._lock:self._logs=rows
+        self._write(f'Найдено подходящих журналов: {len(rows)}. Для расчёта нужен полный лог Apple; −100 отдельно недостаточно.')
+    def _analyse(self):
+        c.require(self._paths['log'],'Выберите журнал последнего неудачного обновления.')
+        e=c.analyse(c.read_log(self._paths['log']))
+        with self._lock:self._evidence=e
+        self._write(e.reason,'ok' if e.kind=='confirmed' else 'warn')
+        if e.kind=='confirmed':self._write(f'Cryptex: {e.declared} + ({e.free} − {e.needed}) + 150 = {e.proposed} МиБ. Сборка {e.build}.','ok')
+    def _find_ipsw(self):
+        if not self._evidence:self._analyse()
+        e=self._evidence;d=self._device
+        c.require(d and e and e.build,'Нужны модель iPhone и сборка из журнала.')
+        found=[]
+        for p in c.discover_ipsw(d.product,e.build):
+            try:
+                if c.firmware(p,d).build.lower()==e.build.lower():found.append(p)
+            except Exception:pass
+        c.require(found,'Совпадающая IPSW не найдена. Выберите файл или скачайте прошивку.')
+        c.require(len(found)==1,'Найдено несколько IPSW. Выберите нужный файл вручную: '+', '.join(map(str,found)))
+        with self._lock:self._paths['ipsw']=str(found[0])
+        self._write('Найдена IPSW: '+found[0].name,'ok')
+    def _download(self):
+        if not self._device:self._detect()
+        if not self._evidence:self._analyse()
+        e=self._evidence;c.require(e and e.kind=='confirmed' and e.build,'Требуется подтверждённая ошибка и сборка из журнала.')
+        c.require(e.ecids==(self._device.ecid,) and e.update,'Журнал не соответствует подключённому iPhone и режиму Update.')
+        p=c.download_firmware(self._device,e.build,self._write)
+        with self._lock:self._paths['ipsw']=str(p)
+        self._write('IPSW скачана, размер и контрольная сумма проверены.','ok')
+    def _check(self):
+        c.require(all(self._paths.values()),'Нужны движок, журнал и IPSW.')
+        self._analyse();self._write('Проверяем ECID, BuildManifest, подпись, хеш IPSW и --no-action. Это может занять время.')
+        p=c.make_plan(self._paths['engine'],self._paths['ipsw'],self._paths['log'])
+        with self._lock:self._plan=p;self._device=p.device;self._engine_ready=True;self._fw=f'iOS {p.fw.version} · {p.fw.build}';self._progress=100;self._result='Проверка пройдена · запись не начиналась'
+        self._write(f'Проверка пройдена. Cryptex {p.value} МиБ. Готово к запуску.','ok')
+    def _auto(self):
+        self._detect();self._find_logs();d=self._device
+        candidates=[]
+        for r in self._logs:
+            try:
+                e=c.analyse(c.read_log(r['path']))
+                if e.ecids==(d.ecid,) and e.kind in ('confirmed','success','suspected'):candidates.append((r,e))
+            except (OSError,ValueError):pass
+        # Never choose silently among distinct historical attempts; identical copies are OK.
+        if not self._paths['log']:
+            c.require(candidates,'Нет журнала с подтверждённым ECID. Выберите оригинальный лог Apple.')
+            c.require(len({c.sha(r['path']) for r,e in candidates})==1,'Найдено несколько попыток этого телефона. Выберите именно последнюю в разделе «Журналы».')
+            r,e=candidates[0];c.require(e.kind=='confirmed' and e.update,'Журнал не подтверждает подходящую ошибку Update.')
+            with self._lock:self._paths['log']=r['path']
+        self._analyse();e=self._evidence;c.require(e.kind=='confirmed' and e.ecids==(d.ecid,) and e.update,'Нужен подтверждённый журнал Update именно этого телефона.')
+        if not self._paths['ipsw']:self._find_ipsw()
+        self._check()
+    def agreement(self,language='ru'):
+        language=language if language in LANGUAGES else 'ru'
+        name='agreement.txt' if language=='ru' else f'agreement.{language}.txt'
+        return {'version':AGREEMENT_VERSION,'text':(c.BASE/name).read_text(encoding='utf-8-sig')}
+    def restore(self,consent,version=None):
+        with self._lock:
+            if consent is not True or version != AGREEMENT_VERSION or self._busy or not self._plan:return {'ok':False,'error':'Сначала выполните проверку и подтвердите согласие владельца.'}
+            p=self._plan
+        # Native confirmation, not only JavaScript state.
+        if not self._window or not self._window.create_confirmation_dialog(self._tr('Подтверждение запуска'),f'{p.device.name} — iOS {p.fw.version}\nCryptex {p.value} MiB. '+self._tr('Подтвердите принятие соглашения {version} и согласие владельца на эту операцию. Начать обновление?').format(version=AGREEMENT_VERSION)):return {'ok':False}
+        with self._lock:
+            if self._busy or self._plan is not p:return {'ok':False,'error':'План изменился. Повторите проверку.'}
+            self._write(f'Соглашение {AGREEMENT_VERSION} принято · {datetime.now(timezone.utc).isoformat()} · {p.device.name} · {p.fw.build}', 'ok')
+            self._plan=None
+            return self._job('Восстановление · не отключайте iPhone',lambda:self._run_restore(p))
+    def _run_restore(self,p,launcher=None):
+        self._write('Повторная проверка устройства, IPSW и подписи. Затем отдельная интерактивная консоль.','warn')
+        proc,log=(launcher or c.launch_restore)(p)
+        with self._lock:self._proc=proc
+        offset=0;tail=''
+        while True:
+            b=b''
+            try:
+                if log.is_file():
+                    with log.open('rb') as f:f.seek(offset);b=f.read(256*1024);offset=f.tell()
+            except OSError:pass
+            if b:
+                txt=b.decode('utf-8',errors='replace');tail=(tail+txt)[-200000:];self._write(txt)
+                for token,stage in [('Sealing System Volume','Запечатывание системного тома'),('Done sending Cryptex1,SystemOS','Cryptex передан'),('Sending Cryptex1,SystemOS','Передача Cryptex')]:
+                    if token in txt:
+                        with self._lock:self._stage=stage
+                        break
+            if proc.poll() is not None:
+                try:
+                    if b and log.stat().st_size>offset:continue
+                except OSError:pass
+                break
+            time.sleep(.5)
+        ok=proc.returncode==0 and 'Status: Restore Finished' in tail
+        with self._lock:self._result='Restore Finished · проверьте загрузку и данные' if ok else f'Успех не подтверждён · код {proc.returncode}';self._progress=100 if ok else None;self._device=None
+        self._write(self._result,'ok' if ok else 'warn')
+    def reports(self):
+        c.DATA.mkdir(parents=True,exist_ok=True)
+        if os.name=='nt':os.startfile(str(c.DATA))
+        return {'ok':True}
+    def export(self):
+        path=self._dialog('report')
+        if not path:return {'ok':False}
+        s=self.state();e=s['evidence'] or {};d=s['device'] or {}
+        Path(path).write_text(f"SRecovery\nРежим: Update\nУстройство: {d.get('name','—')}\nСборка: {e.get('build','—')}\nCryptex: {e.get('proposed','—')}\nРезультат: {s['result']}\nСохранность данных не подтверждается отчётом.\n",encoding='utf-8');return {'ok':True}
+    def utility(self,name):
+        names={'diagnostics','panic','copy_panics','device_info','usb','enter_recovery','exit_recovery','restart','backup','inventory','catalog','history','updates','standard_prepare','verify_firmware','resume_ipsw','inspect_installer'}
+        if name not in names:return {'ok':False,'error':'Unknown tool.'}
+        with self._lock:
+            if self._busy:return {'ok':False,'error':'Operation in progress.'}
+        path=None
+        if name in ('panic','diagnostics','inspect_installer'):
+            path=self._dialog('panic' if name=='panic' else 'package' if name=='inspect_installer' else 'log')
+            if not path:return {'ok':False}
+        if name in ('backup','copy_panics'):
+            path=self._dialog('folder')
+            if not path:return {'ok':False}
+        if name in ('enter_recovery','exit_recovery','restart','backup','copy_panics','resume_ipsw'):
+            if not self._window or not self._window.create_confirmation_dialog('SRecovery',self._tr('Подтвердите согласие владельца устройства. Продолжить операцию?')):return {'ok':False}
+        def task():
+            root=self._paths['engine']
+            if name=='diagnostics':result=x.restore_diagnostics(c.read_log(path))
+            elif name=='panic':result=x.panic_analysis(c.read_log(path))
+            elif name=='device_info':result=x.device_info(root)
+            elif name=='usb':result=x.usb_check()
+            elif name in ('enter_recovery','exit_recovery','restart'):result=x.change_mode(root,name)
+            elif name=='copy_panics':result=x.copy_panics(root,Path(path)/('SRecovery-panics-'+time.strftime('%Y%m%d-%H%M%S')))
+            elif name=='backup':result=x.encrypted_backup(root,Path(path)/('SRecovery-backup-'+time.strftime('%Y%m%d-%H%M%S')))
+            elif name=='inventory':result=x.firmware_inventory()
+            elif name=='verify_firmware':result=x.verify_firmware(root,self._paths['ipsw'])
+            elif name=='resume_ipsw':
+                d=c.get_device(root);e=c.analyse(c.read_log(self._paths['log']))
+                c.require(e.kind=='confirmed' and e.update and e.ecids==(d.ecid,) and e.build,'Matching confirmed Update log required.')
+                path_result=x.resumable_download(d,e.build,self._write)
+                with self._lock:self._paths['ipsw']=str(path_result)
+                result={'file':str(path_result),'status':'Verified'}
+            elif name=='inspect_installer':result=x.inspect_installer(path)
+            elif name=='standard_prepare':
+                p=x.standard_plan(root,self._paths['ipsw'],self._paths['log'])
+                with self._lock:self._standard_plan=p
+                result={'device':p.device.name,'build':p.fw.build,'mode':'Standard Update','cryptex_override':False}
+            elif name=='catalog':
+                d=x.device_info(root);result=x.catalog(d.get('product') or d.get('ProductType',''))
+            elif name=='history':result=x.session_history()
+            elif name=='updates':
+                cfg=json.loads((c.BASE/'release_config.json').read_text(encoding='utf-8'));result=x.release_check(cfg.get('github_repository',''))
+            with self._lock:self._tools[name]=result
+            self._write('Tool: '+name+' · completed','ok')
+        with self._lock:
+            if self._busy:return {'ok':False}
+            self._clear();self._tools.pop(name,None)
+            if name in ('enter_recovery','exit_recovery','restart'):self._device=None
+            return self._job('SRecovery · '+name,task)
+    def standard_restore(self,consent,version=None):
+        with self._lock:
+            if consent is not True or version!=AGREEMENT_VERSION or self._busy or not self._standard_plan:return {'ok':False,'error':'Standard Update preflight and owner consent required.'}
+            p=self._standard_plan
+        if not self._window or not self._window.create_confirmation_dialog('SRecovery',f'{p.device.name} — iOS {p.fw.version} — Standard Update. '+self._tr('Подтвердите принятие соглашения {version} и согласие владельца на эту операцию. Начать обновление?').format(version=AGREEMENT_VERSION)):return {'ok':False}
+        with self._lock:
+            if self._busy or self._standard_plan is not p:return {'ok':False}
+            self._clear();self._write(f'Standard Update · agreement {AGREEMENT_VERSION} · {p.fw.build}')
+            return self._job('Standard Update',lambda:self._run_restore(p,x.launch_standard))
+    def utility_export(self,name):
+        with self._lock:
+            if self._busy or name not in self._tools:return {'ok':False}
+            result=self._tools[name]
+        path=self._dialog('report')
+        if not path:return {'ok':False}
+        Path(path).write_text(json.dumps({'tool':name,'result':result},ensure_ascii=False,indent=2),encoding='utf-8');return {'ok':True}
+    def _international_url(self):
+        # Only the published, user-provided destination is accepted. No redirect proxy.
+        try:
+            cfg=json.loads((c.BASE/'donation.json').read_text(encoding='utf-8'))
+            url=cfg.get('international_url','')
+            return url if url=='https://boosty.to/srecovery/donate' else ''
+        except (OSError,ValueError,AttributeError):return ''
+    def international_donation(self):
+        return {'available':bool(self._international_url())}
+    def open_international_donation(self):
+        url=self._international_url()
+        if not url:return {'ok':False,'error':self._tr('Ссылка поддержки не настроена.')}
+        try:
+            if webbrowser.open(url):return {'ok':True}
+        except (OSError,webbrowser.Error):pass
+        return {'ok':False,'error':self._tr('Не удалось открыть браузер.')}
+    def _closing(self):
+        with self._lock:return not self._busy
+
+def main():
+    import webview
+    # Prevent simultaneous operations in two instances on the same Windows session.
+    mutex=None;kernel=None
+    if os.name=='nt':
+        import ctypes
+        from ctypes import wintypes
+        kernel=ctypes.WinDLL('kernel32',use_last_error=True)
+        kernel.CreateMutexW.argtypes=[ctypes.c_void_p,wintypes.BOOL,wintypes.LPCWSTR]
+        kernel.CreateMutexW.restype=wintypes.HANDLE
+        kernel.CloseHandle.argtypes=[wintypes.HANDLE]
+        mutex=kernel.CreateMutexW(None,False,'SRecovery.SalmanTSP.2026')
+        if not mutex:raise OSError(ctypes.get_last_error(),'Cannot create application mutex')
+        if ctypes.get_last_error()==183:
+            kernel.CloseHandle(mutex)
+            ctypes.windll.user32.MessageBoxW(None,'SRecovery is already running.','SRecovery',0x40)
+            return
+    try:
+        api=Studio(); html=(c.BASE/'ui.html').read_text(encoding='utf-8')
+        w=webview.create_window('SRecovery',html=html,js_api=api,width=1400,height=900,min_size=(1050,720),background_color='#100c24')
+        api._window=w;w.events.closing+=api._closing
+        webview.start(gui='edgechromium' if os.name=='nt' else None,debug=False)
+    finally:
+        if mutex:kernel.CloseHandle(mutex)
+if __name__=='__main__':
+    try:
+        if len(sys.argv)==3 and sys.argv[1]=='--self-test':
+            from selftest import run_selftest
+            sys.exit(run_selftest(Path(sys.argv[2])))
+        main()
+    except Exception:
+        c.DATA.mkdir(parents=True,exist_ok=True);(c.DATA/'startup-error.txt').write_text(traceback.format_exc(),encoding='utf-8');raise

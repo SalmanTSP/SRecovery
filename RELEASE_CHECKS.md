@@ -1,3 +1,16 @@
+# SRecovery 1.2.2 — validation
+
+- 81 source unittest tests passed on Linux, including version ordering, published preview selection, required assets, drafts, pagination, network failure, official URL allowlist, and independent background check. Device and GitHub API calls are mocked.
+- Chromium/Playwright integration passed: 14 sections, 17 tool dispatches, all four languages, new update status and release-page button, agreement and startup restore gate.
+- Source self-test passed, including configured official update repository.
+- Real original Apple update log reanalysis: 5892 + (6942 - 6251) + 150 = 6733 MiB. No customer log or identifiers distributed.
+- core.py byte comparison: only VERSION changed; build_engine.sh unchanged byte-for-byte; extensions.py outside release_check unchanged.
+- Previous Windows build fixes retained: explicit UTF-8 and Python SHA256.
+- Live GitHub API could not be accessed in the review environment (DNS); test on Windows with real network. No Windows EXE or Setup compiled here. Native clean install, USB and GUI recovery require separate test hardware. Original patch checkout is still unpinned; no claim of reproducible or fully validated restore engine.
+- The updated site files change release links only; upload them after publishing v1.2.2. Keep verification and screenshot files intact.
+
+## Historical v1.2.1 review
+
 # SRecovery 1.2.1 — release review
 
 ## Executed in the Linux review environment

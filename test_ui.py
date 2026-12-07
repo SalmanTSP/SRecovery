@@ -45,6 +45,13 @@ with sync_playwright() as pw:
         for i in range(buttons.count()):
             b=buttons.nth(i);name=b.get_attribute('data-utility');b.click();p.wait_for_function("window.toolClicks.includes("+repr(name)+")")
     expected=set(p.locator('[data-utility]').evaluate_all('(nodes)=>nodes.map(n=>n.dataset.utility)'));assert set(p.evaluate('window.toolClicks'))==expected,(expected,p.evaluate('window.toolClicks'))
+    p.locator('[data-page=updates]').click()
+    p.evaluate("window.pywebview.api.state=async()=>({...await window.bridge('state',[0]),tools:{updates:{latest:'v1.2.3',newer:true,prerelease:true,status:'update_available'}},busy:false})")
+    p.wait_for_function("document.getElementById('update-summary').textContent.includes('v1.2.3')")
+    for lang,label in [('en','Update available'),('zh','有可用更新'),('ar','يتوفر تحديث'),('ru','Доступно обновление')]:
+        p.locator('.top [data-lang='+lang+']').click();p.wait_for_function("document.getElementById('update-summary').textContent.includes("+repr(label)+")")
+    p.evaluate("window.releaseOpened=false;window.pywebview.api.open_release_page=async()=>{window.releaseOpened=true;return {ok:true}}")
+    p.locator('[data-release-page]').click();p.wait_for_function('window.releaseOpened===true')
     assert not errors,errors
     if os.environ.get('UI_SCREENSHOT'):p.screenshot(path=os.environ['UI_SCREENSHOT'],full_page=True)
     browser.close()

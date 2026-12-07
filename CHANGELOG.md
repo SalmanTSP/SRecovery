@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.2.2 — maintenance preview
+- Official GitHub repository configured. Startup and manual release checks include published previews and stable releases with installer and SHA256 assets. Numeric version comparison, localized status and official release page action. No automatic download or execution.
+- The update check does not alter recovery plans or device state.
+- Windows UTF-8 and Python SHA256 build fixes retained.
+- Cryptex algorithm and engine build script unchanged.
+- Native Windows build/acceptance and real-device GUI recovery remain pending for this version.
+
 ## 1.2.1 — public preview candidate
 - Boosty and Sberbank donation options, four interface languages.
 - Single-instance guard and packaged self-test before installer compilation.

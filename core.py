@@ -3,7 +3,7 @@ from pathlib import Path
 import os, re, sys, subprocess, zipfile, plistlib, json, urllib.request, hashlib, shutil, time
 from dataclasses import dataclass
 
-VERSION='1.2.1'
+VERSION='1.2.2'
 BASE=Path(__file__).resolve().parent
 HOME=Path(os.environ.get('USERPROFILE', Path.home()))
 DATA=Path(os.environ.get('LOCALAPPDATA',HOME))/ 'SalmanTSPRecovery'

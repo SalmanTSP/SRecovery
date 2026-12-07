@@ -70,8 +70,8 @@ class ReleaseChecks(unittest.TestCase):
             def read(self,*args):return json.dumps(self.v).encode()
         with patch('urllib.request.urlopen',return_value=R({'firmwares':[{'version':'27.2.1','buildid':'24B156','signed':True}]})):
             self.assertTrue(x.catalog('iPhone12,1')[0]['signed'])
-        with patch('urllib.request.urlopen',return_value=R({'tag_name':'v9.0.0'})):
-            self.assertTrue(x.release_check('owner/repo')['newer'])
+        with patch('urllib.request.urlopen',return_value=R([{'tag_name':'v9.0.0','draft':False,'prerelease':True,'published_at':'2026-01-01','assets':[{'name':n,'state':'uploaded','size':1} for n in ('SRecovery_Setup.exe','SHA256SUMS.txt')]}])):
+            self.assertTrue(x.release_check('SalmanTSP/SRecovery')['newer'])
     def test_firmware_inventory(self):
         with tempfile.TemporaryDirectory() as t:
             p=Path(t)/'fw.ipsw'
@@ -95,3 +95,58 @@ class ReleaseChecks(unittest.TestCase):
             root=Path(t);log=root/'log';log.write_text('unknown error');p=c.Plan(d,f,0,root/'fw.ipsw',log,root/'engine','hash',(1,2),'hash')
             with patch.object(c,'DATA',root),patch.object(x,'os',SimpleNamespace(name='nt')),patch.object(c,'revalidate'),patch.object(c,'env_for',return_value={'PATH':'test'}),patch.object(x.subprocess,'Popen',return_value=Mock()) as proc:
                 x.launch_standard(p);self.assertNotIn(c.MARKER.decode(),proc.call_args.kwargs['env']);self.assertNotIn('--erase',proc.call_args.args[0])
+
+class UpdateChecks(unittest.TestCase):
+    REPO='SalmanTSP/SRecovery'
+    def release(self,tag,preview=True,**changes):
+        d={'tag_name':tag,'draft':False,'prerelease':preview,'published_at':'2026-12-07T00:00:00Z','assets':[{'name':n,'state':'uploaded','size':1} for n in ('SRecovery_Setup.exe','SHA256SUMS.txt')]}
+        d.update(changes);return d
+    def response(self,obj):
+        m=Mock();m.__enter__=Mock(return_value=m);m.__exit__=Mock(return_value=False);m.read.return_value=json.dumps(obj).encode();return m
+    def check(self,rows):
+        with patch('urllib.request.urlopen',return_value=self.response(rows)) as req:
+            out=x.release_check(self.REPO)
+            self.assertEqual(req.call_args.args[0].full_url,'https://api.github.com/repos/SalmanTSP/SRecovery/releases?per_page=100&page=1')
+            return out
+    def test_preview_found(self):
+        r=self.check([self.release('v1.2.1',False),self.release('v1.2.3')]);self.assertTrue(r['newer']);self.assertTrue(r['prerelease']);self.assertEqual(r['latest'],'v1.2.3')
+    def test_numeric_sort_and_stable(self):
+        r=self.check([self.release('v1.9.9'),self.release('v1.10.0',False)]);self.assertEqual(r['latest'],'v1.10.0');self.assertFalse(r['prerelease'])
+    def test_draft_missing_assets_bad_tag(self):
+        r=self.check([self.release('v9.0.0',draft=True),self.release('v8.0.0',assets=[]),self.release('v7.0.0',published_at=None),self.release('v6.0.0-rc1'),self.release('v1.2.2')]);self.assertEqual(r['latest'],'v1.2.2');self.assertFalse(r['newer'])
+    def test_no_release(self):
+        r=self.check([]);self.assertEqual(r['status'],'no_eligible_release');self.assertIsNone(r['latest'])
+    def test_invalid_repo_no_network(self):
+        with patch('urllib.request.urlopen') as req:
+            with self.assertRaises(ValueError):x.release_check('other/repo')
+            req.assert_not_called()
+    def test_malformed_and_network_failure(self):
+        with patch('urllib.request.urlopen',return_value=self.response({'message':'error'})):
+            with self.assertRaises(ValueError):x.release_check(self.REPO)
+        with patch('urllib.request.urlopen',side_effect=OSError('offline')):
+            with self.assertRaises(OSError):x.release_check(self.REPO)
+    def test_pagination(self):
+        with patch('urllib.request.urlopen',side_effect=[self.response([self.release('v1.0.0')]*100),self.response([self.release('v2.0.0')])]) as req:
+            self.assertEqual(x.release_check(self.REPO)['latest'],'v2.0.0');self.assertEqual(req.call_count,2);self.assertTrue(req.call_args.args[0].full_url.endswith('page=2'))
+    def test_browser_safe_destination(self):
+        s=Studio()
+        with patch('app.webbrowser.open',return_value=True) as w:
+            s._tools['updates']={'latest':'v1.2.3','page':'https://evil.test'};self.assertTrue(s.open_release_page()['ok']);w.assert_called_with('https://github.com/SalmanTSP/SRecovery/releases/tag/v1.2.3')
+            s._tools['updates']={'latest':'../../evil'};self.assertTrue(s.open_release_page()['ok']);w.assert_called_with('https://github.com/SalmanTSP/SRecovery/releases')
+            s._busy=True;self.assertFalse(s.open_release_page()['ok']);self.assertEqual(w.call_count,2)
+    def test_official_packaged_config(self):
+        self.assertEqual(json.loads((c.BASE/'release_config.json').read_text(encoding='utf-8'))['github_repository'],self.REPO)
+    def test_background_update_does_not_change_recovery_state(self):
+        s=Studio();p=Mock();s._plan=p;s._busy=True
+        with patch.object(x,'release_check',return_value={'status':'update_available','newer':True,'latest':'v1.2.3'}):
+            self.assertTrue(s.check_updates()['ok'])
+            for _ in range(100):
+                if not s._update_checking:break
+                time.sleep(.01)
+            self.assertIs(s._plan,p);self.assertTrue(s._busy);self.assertTrue(s.state()['tools']['updates']['newer'])
+        with patch.object(x,'release_check',side_effect=OSError('offline')):
+            self.assertTrue(s.check_updates()['ok'])
+            for _ in range(100):
+                if not s._update_checking:break
+                time.sleep(.01)
+            self.assertEqual(s.state()['tools']['updates']['status'],'check_failed');self.assertIs(s._plan,p)

@@ -1,4 +1,4 @@
-# SRecovery 1.2.1 — Windows x64, release candidate
+# SRecovery 1.2.2 — Windows x64, release candidate
 
 Professional iOS Recovery · Developed by SalmanTSP · 2026
 

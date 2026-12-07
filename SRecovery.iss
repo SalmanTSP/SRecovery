@@ -1,5 +1,5 @@
 #define MyAppName "SRecovery"
-#define MyAppVersion "1.2.1"
+#define MyAppVersion "1.2.2"
 [Setup]
 AppId={{CD41029C-21A7-49D8-BA32-D26CA72E88B2}
 AppName={#MyAppName}
@@ -17,11 +17,11 @@ OutputDir=release
 OutputBaseFilename=SRecovery_Setup
 SetupIconFile=app.ico
 UninstallDisplayIcon={app}\SRecovery.exe
-VersionInfoVersion=1.2.1.0
+VersionInfoVersion=1.2.2.0
 VersionInfoCompany=SalmanTSP
 VersionInfoDescription=SRecovery Setup
 VersionInfoProductName=SRecovery
-VersionInfoProductVersion=1.2.1
+VersionInfoProductVersion=1.2.2
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern

@@ -40,6 +40,8 @@ def run_selftest(output: Path):
         report['checks']['languages']=list(LANGUAGES)
         c.require(s.donation()['phone'] and s.international_donation()['available'],'Donation configuration missing')
         report['checks']['donations']=True
+        c.require(json.loads((c.BASE/'release_config.json').read_text(encoding='utf-8')).get('github_repository')=='SalmanTSP/SRecovery','Official update configuration missing')
+        report['checks']['update_repository']=True
         if os.name=='nt':
             import webview, clr_loader
             report['checks']['windows_runtime_imports']=True

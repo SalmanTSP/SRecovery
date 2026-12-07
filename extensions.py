@@ -138,11 +138,39 @@ def session_history():
     return {'sessions':rows,'total':len(rows),'finished':sum(r['result'].startswith('Restore Finished') for r in rows)}
 
 def release_check(repo):
-    c.require(re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+',repo or ''),'Release repository not configured.')
-    req=urllib.request.Request('https://api.github.com/repos/'+repo+'/releases/latest',headers={'User-Agent':'SRecovery','Accept':'application/vnd.github+json'})
-    with urllib.request.urlopen(req,timeout=20) as r:obj=json.loads(r.read(1024*1024))
-    tag=str(obj.get('tag_name',''));m=re.fullmatch(r'v?(\d+)\.(\d+)\.(\d+)',tag);c.require(m,'Unsupported release version.')
-    return {'latest':tag,'current':c.VERSION,'newer':tuple(map(int,m.groups()))>tuple(map(int,c.VERSION.split('.'))),'page':'https://github.com/'+repo+'/releases/latest','note':'Manual update only. Verify publisher signature and checksum before installing.'}
+    """Find the highest published numeric version, including preview releases.
+
+    Never trust external download URLs or automatically install software.
+    Only releases with both installer and checksum assets are eligible.
+    """
+    c.require(isinstance(repo,str) and repo.casefold()=='salmantsp/srecovery','Official release repository not configured.')
+    repo='SalmanTSP/SRecovery'
+    current=tuple(map(int,c.VERSION.split('.')))
+    candidates=[]
+    for page in range(1,11):
+        url=f'https://api.github.com/repos/{repo}/releases?per_page=100&page={page}'
+        req=urllib.request.Request(url,headers={'User-Agent':'SRecovery/'+c.VERSION,'Accept':'application/vnd.github+json'})
+        with urllib.request.urlopen(req,timeout=20) as response:
+            raw=response.read(8*1024*1024+1)
+        c.require(len(raw)<=8*1024*1024,'GitHub release response too large.')
+        rows=json.loads(raw)
+        c.require(isinstance(rows,list) and len(rows)<=100,'Unexpected GitHub release response.')
+        for item in rows:
+            if not isinstance(item,dict) or item.get('draft') is not False or not item.get('published_at') or type(item.get('prerelease')) is not bool:continue
+            tag=item.get('tag_name')
+            m=re.fullmatch(r'v?(0|[1-9]\d{0,8})\.(0|[1-9]\d{0,8})\.(0|[1-9]\d{0,8})',tag or '') if isinstance(tag,str) else None
+            if not m:continue
+            assets=item.get('assets')
+            if not isinstance(assets,list):continue
+            names={a.get('name') for a in assets if isinstance(a,dict) and isinstance(a.get('name'),str) and a.get('state')=='uploaded' and type(a.get('size')) is int and a['size']>0}
+            if not {'SRecovery_Setup.exe','SHA256SUMS.txt'}<=names:continue
+            candidates.append((tuple(map(int,m.groups())),not item['prerelease'],tag))
+        if len(rows)<100:break
+    else:raise ValueError('Too many release pages to verify; open the official release page manually.')
+    base='https://github.com/'+repo+'/releases'
+    if not candidates:return {'latest':None,'current':c.VERSION,'newer':False,'prerelease':None,'status':'no_eligible_release','page':base,'note':'No published release with installer and checksums found.'}
+    version,stable,tag=max(candidates)
+    return {'latest':tag,'current':c.VERSION,'newer':version>current,'prerelease':not stable,'status':'update_available' if version>current else 'up_to_date','page':base+'/tag/'+tag,'note':'Manual update only. Verify publisher signature and checksum before installing.'}
 
 def standard_plan(root,ipsw,log):
     """Independent Update-only plan. Never substitute standard update for Cryptex evidence."""

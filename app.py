@@ -22,7 +22,7 @@ class Studio:
         self._language=load_language(); self._lock=threading.RLock(); self._window=None; self._plan=None; self._device=None; self._evidence=None
         self._busy=False; self._proc=None; self._lines=[]; self._seq=0; self._logs=[]; self._extra=None
         self._paths={'engine':str(c.default_engine()),'log':'','ipsw':''}; self._stage='Готово к диагностике'; self._engine_ready=False; self._result=''; self._fw=''; self._progress=None
-        self._tools={};self._standard_plan=None
+        self._tools={};self._standard_plan=None;self._update_checking=False
         self._write('SRecovery · локальная диагностика. Начните с проверки движка.')
     def _tr(self,text):
         return TRANSLATIONS.get(text,{}).get(self._language,text)
@@ -259,9 +259,26 @@ class Studio:
         if not path:return {'ok':False}
         s=self.state();e=s['evidence'] or {};d=s['device'] or {}
         Path(path).write_text(f"SRecovery\nРежим: Update\nУстройство: {d.get('name','—')}\nСборка: {e.get('build','—')}\nCryptex: {e.get('proposed','—')}\nРезультат: {s['result']}\nСохранность данных не подтверждается отчётом.\n",encoding='utf-8');return {'ok':True}
+    def check_updates(self):
+        # Read-only network check, independent of all device/recovery state.
+        with self._lock:
+            if self._update_checking:return {'ok':False,'error':'Update check already running.'}
+            self._update_checking=True
+            self._tools['updates']={'status':'checking','newer':False,'current':c.VERSION}
+        def task():
+            try:
+                cfg=json.loads((c.BASE/'release_config.json').read_text(encoding='utf-8'))
+                result=x.release_check(cfg.get('github_repository',''))
+            except Exception as exc:
+                result={'status':'check_failed','newer':False,'current':c.VERSION,'error':str(exc)[:300]}
+            with self._lock:
+                self._tools['updates']=result;self._update_checking=False
+        threading.Thread(target=task,daemon=True).start()
+        return {'ok':True}
     def utility(self,name):
         names={'diagnostics','panic','copy_panics','device_info','usb','enter_recovery','exit_recovery','restart','backup','inventory','catalog','history','updates','standard_prepare','verify_firmware','resume_ipsw','inspect_installer'}
         if name not in names:return {'ok':False,'error':'Unknown tool.'}
+        if name=='updates':return self.check_updates()
         with self._lock:
             if self._busy:return {'ok':False,'error':'Operation in progress.'}
         path=None
@@ -298,8 +315,6 @@ class Studio:
             elif name=='catalog':
                 d=x.device_info(root);result=x.catalog(d.get('product') or d.get('ProductType',''))
             elif name=='history':result=x.session_history()
-            elif name=='updates':
-                cfg=json.loads((c.BASE/'release_config.json').read_text(encoding='utf-8'));result=x.release_check(cfg.get('github_repository',''))
             with self._lock:self._tools[name]=result
             self._write('Tool: '+name+' · completed','ok')
         with self._lock:
@@ -339,6 +354,17 @@ class Studio:
             if webbrowser.open(url):return {'ok':True}
         except (OSError,webbrowser.Error):pass
         return {'ok':False,'error':self._tr('Не удалось открыть браузер.')}
+    def open_release_page(self):
+        with self._lock:
+            if self._busy:return {'ok':False}
+            result=self._tools.get('updates',{})
+        tag=result.get('latest')
+        url='https://github.com/SalmanTSP/SRecovery/releases'
+        if isinstance(tag,str) and re.fullmatch(r'v?(0|[1-9]\d{0,8})\.(0|[1-9]\d{0,8})\.(0|[1-9]\d{0,8})',tag):url+='/tag/'+tag
+        try:
+            if webbrowser.open(url):return {'ok':True}
+        except (OSError,webbrowser.Error):pass
+        return {'ok':False,'error':self._tr('Не удалось открыть браузер.')}
     def _closing(self):
         with self._lock:return not self._busy
 
@@ -363,6 +389,7 @@ def main():
         api=Studio(); html=(c.BASE/'ui.html').read_text(encoding='utf-8')
         w=webview.create_window('SRecovery',html=html,js_api=api,width=1400,height=900,min_size=(1050,720),background_color='#100c24')
         api._window=w;w.events.closing+=api._closing
+        api.check_updates()
         webview.start(gui='edgechromium' if os.name=='nt' else None,debug=False)
     finally:
         if mutex:kernel.CloseHandle(mutex)

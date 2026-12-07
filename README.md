@@ -7,6 +7,8 @@
   <p>English · <a href="docs/README.ru.md">Русский</a> · <a href="docs/README.zh.md">简体中文</a> · <a href="docs/README.ar.md">العربية</a></p>
 </div>
 
+<img width="1680" height="1316" alt="image" src="https://github.com/user-attachments/assets/f2e93de4-6d9a-4ada-b9bd-43697420040e" />
+
 ## What is SRecovery?
 
 SRecovery is a free, local Windows utility for iPhone recovery and diagnostics. It was created after a real iPhone 11 update failed with **restore error -100 / `failed to install splat`** and the phone became stuck in Recovery Mode. The underlying cause was insufficient space for the Cryptex SystemOS image, not a confirmed physical NAND fault.
